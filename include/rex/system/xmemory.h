@@ -299,6 +299,11 @@ class PhysicalHeap : public BaseHeap {
   // For a page not allocated in this view the parent heap is the authority.
   rex::memory::PageAccess GuestAccessForSystemPage(uint32_t system_page) const;
 
+  // Resolve read watch: arm makes the range inaccessible in this view so the
+  // first touch faults; disarm restores the guest's protection, keeping the
+  // read-only state of pages that still carry a write watch.
+  void SetResolveReadWatch(uint32_t physical_address, uint32_t length, bool arm);
+
  protected:
   VirtualHeap* parent_heap_;
 
@@ -484,6 +489,11 @@ class Memory {
   void StartWatchMemDiagnostic(uint32_t physical_address, uint32_t length);
   void StopWatchMemDiagnostic();
 
+  // REX_WATCH_RESOLVE_READS: after a resolve readback lands in guest memory,
+  // make its pages fault on first touch and count guest and host reads and
+  // writes per install. Answers which resolved surfaces the CPU consumes.
+  void ArmResolveReadWatch(uint32_t physical_address, uint32_t length);
+
   // Allocates virtual memory from the 'system' heap.
   // System memory is kept separate from game memory but is still accessible
   // using normal guest virtual addresses. Kernel structures and other internal
@@ -613,6 +623,21 @@ class Memory {
     std::vector<uint8_t> pages;
   };
   std::vector<WatchMemWriter> watch_mem_writers_;
+
+  struct ResolveReadWatch {
+    uint32_t base = 0;
+    uint32_t length = 0;
+    uint32_t epoch = 0;
+    uint32_t guest_reads = 0;
+    uint32_t guest_writes = 0;
+    uint32_t host_reads = 0;
+    uint32_t host_writes = 0;
+    uint32_t guest_read_traces = 0;
+  };
+  std::vector<ResolveReadWatch> resolve_read_watches_;
+  uint32_t resolve_read_arms_ = 0;
+  uint32_t resolve_read_faults_ = 0;
+  bool HandleResolveReadWatchFault(uint32_t virtual_address, bool is_write);
   uint32_t watch_mem_writers_dropped_ = 0;
   std::atomic<bool> watch_mem_stop_{false};
   std::thread watch_mem_thread_;

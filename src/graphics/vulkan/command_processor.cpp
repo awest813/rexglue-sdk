@@ -5261,6 +5261,12 @@ void VulkanCommandProcessor::InstallReadbackSlot(const ReadbackBuffer& readback,
                       written_address, written_length, nonzero, uint32_t(is_scaled));
         }
       }
+      // Diagnostic: fault on the first touch of the installed bytes, to learn
+      // which resolve destinations the guest CPU actually reads.
+      static const bool watch_reads = getenv("REX_WATCH_RESOLVE_READS") != nullptr;
+      if (watch_reads) {
+        memory_->ArmResolveReadWatch(written_address, written_length);
+      }
     }
   }
 

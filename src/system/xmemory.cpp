@@ -31,6 +31,7 @@
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/mmio_handler.h>
 #include <rex/system/xmemory.h>
+#include <rex/system/xthread.h>
 #include <rex/thread.h>
 
 // TODO(benvanik): move xbox.h out
@@ -500,6 +501,9 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
   // Will be rounded to physical page boundaries internally, so just pass 1 as
   // the length - guranteed not to cross page boundaries also.
   auto physical_heap = static_cast<PhysicalHeap*>(heap);
+  if (!resolve_read_watches_.empty() && HandleResolveReadWatchFault(virtual_address, is_write)) {
+    return true;
+  }
   if (physical_heap->TriggerCallbacks(std::move(global_lock_locked_once), virtual_address, 1,
                                       is_write, false)) {
     return true;
@@ -659,6 +663,131 @@ void Memory::StopWatchMemDiagnostic() {
   }
   UnregisterPhysicalMemoryInvalidationCallback(watch_mem_callback_handle_);
   watch_mem_callback_handle_ = nullptr;
+}
+
+void Memory::ArmResolveReadWatch(uint32_t physical_address, uint32_t length) {
+  if (!length) {
+    return;
+  }
+  auto global_lock = global_critical_region_.Acquire();
+  ResolveReadWatch* watch = nullptr;
+  for (ResolveReadWatch& candidate : resolve_read_watches_) {
+    if (candidate.base == physical_address) {
+      watch = &candidate;
+      break;
+    }
+  }
+  if (!watch) {
+    if (resolve_read_watches_.empty()) {
+      REXSYS_WARN("REX_WATCH_RESOLVE_READS armed: resolve destinations fault on first access");
+    }
+    resolve_read_watches_.emplace_back();
+    watch = &resolve_read_watches_.back();
+    watch->base = physical_address;
+  } else {
+    if (watch->guest_reads || watch->guest_writes || watch->host_reads || watch->host_writes) {
+      REXSYS_WARN("RBREAD dest={:08X} len={} epoch={} guest_r={} guest_w={} host_r={} host_w={}",
+                  watch->base, watch->length, watch->epoch, watch->guest_reads,
+                  watch->guest_writes, watch->host_reads, watch->host_writes);
+    }
+    if (watch->length) {
+      heaps_.vA0000000.SetResolveReadWatch(watch->base, watch->length, false);
+      heaps_.vC0000000.SetResolveReadWatch(watch->base, watch->length, false);
+      heaps_.vE0000000.SetResolveReadWatch(watch->base, watch->length, false);
+    }
+  }
+  watch->length = length;
+  ++watch->epoch;
+  watch->guest_reads = watch->guest_writes = watch->host_reads = watch->host_writes = 0;
+  heaps_.vA0000000.SetResolveReadWatch(physical_address, length, true);
+  heaps_.vC0000000.SetResolveReadWatch(physical_address, length, true);
+  heaps_.vE0000000.SetResolveReadWatch(physical_address, length, true);
+  if (++resolve_read_arms_ == 1) {
+    // Self-test: this read must fault and be counted as one host read of the
+    // first destination, proving the arm and the handler both work.
+    size_t page_length = system_page_size_;
+    rex::memory::PageAccess armed_access = rex::memory::PageAccess::kReadWrite;
+    rex::memory::QueryProtect(TranslateVirtual(0xA0000000u + physical_address), page_length,
+                              armed_access);
+    volatile uint8_t probe = *TranslateVirtual<const uint8_t*>(0xA0000000u + physical_address);
+    (void)probe;
+    REXSYS_WARN("RBREAD self-test: dest={:08X} armed access={} then read through the A0 view, "
+                "faults so far={}",
+                physical_address, uint32_t(armed_access), resolve_read_faults_);
+  }
+  if (resolve_read_arms_ % 5000 == 0) {
+    REXSYS_WARN("RBREAD arms={} faults={} destinations={}", resolve_read_arms_,
+                resolve_read_faults_, resolve_read_watches_.size());
+  }
+}
+
+bool Memory::HandleResolveReadWatchFault(uint32_t virtual_address, bool is_write) {
+  uint32_t physical_address = GetPhysicalAddress(virtual_address);
+  if (physical_address == UINT32_MAX) {
+    return false;
+  }
+  ResolveReadWatch* watch = nullptr;
+  for (ResolveReadWatch& candidate : resolve_read_watches_) {
+    if (physical_address >= candidate.base && physical_address - candidate.base < candidate.length) {
+      watch = &candidate;
+      break;
+    }
+  }
+  if (!watch) {
+    return false;
+  }
+  ++resolve_read_faults_;
+  // One fault per page per install: the page opens on its first touch.
+  uint32_t page_base = physical_address & ~(system_page_size_ - 1);
+  heaps_.vA0000000.SetResolveReadWatch(page_base, system_page_size_, false);
+  heaps_.vC0000000.SetResolveReadWatch(page_base, system_page_size_, false);
+  heaps_.vE0000000.SetResolveReadWatch(page_base, system_page_size_, false);
+  // Host threads such as the GPU worker are XThreads too; only a guest thread
+  // counts as the game reading its own memory.
+  rex::system::XThread* thread = rex::system::XThread::GetCurrentThread();
+  bool guest = thread != nullptr && thread->is_guest_thread();
+  if (guest) {
+    if (is_write) {
+      ++watch->guest_writes;
+    } else {
+      ++watch->guest_reads;
+    }
+  } else {
+    if (is_write) {
+      ++watch->host_writes;
+    } else {
+      ++watch->host_reads;
+    }
+  }
+  if (guest && !is_write && watch->guest_read_traces < 2) {
+    ++watch->guest_read_traces;
+    void* frames[16];
+    int frame_count = backtrace(frames, 16);
+    REXSYS_WARN("RBREAD dest={:08X} guest read at +{:#X} on thread {:#X}", watch->base,
+                physical_address - watch->base, rex::thread::current_thread_id());
+    for (int i = 0; i < frame_count; ++i) {
+      Dl_info info;
+      if (dladdr(frames[i], &info) && info.dli_sname) {
+        REXSYS_WARN("RBREAD   frame {}: {}+{:#x}", i, info.dli_sname,
+                    uintptr_t(frames[i]) - uintptr_t(info.dli_saddr));
+      } else if (dladdr(frames[i], &info) && info.dli_fname) {
+        REXSYS_WARN("RBREAD   frame {}: {}+{:#x}", i, info.dli_fname,
+                    uintptr_t(frames[i]) - uintptr_t(info.dli_fbase));
+      }
+    }
+  }
+  if (is_write) {
+    // A page restored to read-only still carries a write watch; let the usual
+    // path serve that fault.
+    size_t page_length = system_page_size_;
+    rex::memory::PageAccess access;
+    void* host_page = TranslateVirtual(virtual_address & ~(system_page_size_ - 1));
+    if (rex::memory::QueryProtect(host_page, page_length, access) &&
+        access != rex::memory::PageAccess::kReadWrite) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::pair<uint32_t, uint32_t> Memory::WatchMemCallbackThunk(void* context_ptr,
@@ -2077,6 +2206,60 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
                          (system_page_last + 1 - protect_system_page_first) * system_page_size_,
                          protect_access);
   }
+}
+
+void PhysicalHeap::SetResolveReadWatch(uint32_t physical_address, uint32_t length, bool arm) {
+  uint32_t physical_address_offset = GetPhysicalAddress(heap_base_);
+  if (physical_address < physical_address_offset) {
+    if (physical_address_offset - physical_address >= length) {
+      return;
+    }
+    length -= physical_address_offset - physical_address;
+    physical_address = physical_address_offset;
+  }
+  uint32_t heap_relative_address = physical_address - physical_address_offset;
+  if (heap_relative_address >= heap_size_) {
+    return;
+  }
+  length = std::min(length, heap_size_ - heap_relative_address);
+  if (length == 0) {
+    return;
+  }
+  uint32_t system_page_first = (heap_relative_address + host_address_offset()) / system_page_size_;
+  uint32_t system_page_last =
+      (heap_relative_address + length - 1 + host_address_offset()) / system_page_size_;
+  system_page_last = std::min(system_page_last, system_page_count_ - 1);
+  uint8_t* protect_base = membase_ + heap_base_;
+  auto global_lock = global_critical_region_.Acquire();
+  if (arm) {
+    rex::memory::Protect(protect_base + system_page_first * system_page_size_,
+                         (system_page_last + 1 - system_page_first) * system_page_size_,
+                         rex::memory::PageAccess::kNoAccess);
+    return;
+  }
+  // A page with a pending write watch must go back to read-only, or a guest
+  // write after this watch would never reach the GPU caches.
+  auto restored_access = [this](uint32_t i) {
+    rex::memory::PageAccess access = GuestAccessForSystemPage(i);
+    if (access == rex::memory::PageAccess::kReadWrite &&
+        (system_page_flags_[i >> 6].notify_on_invalidation & (uint64_t(1) << (i & 63))) != 0) {
+      access = rex::memory::PageAccess::kReadOnly;
+    }
+    return access;
+  };
+  uint32_t run_first = system_page_first;
+  rex::memory::PageAccess run_access = restored_access(system_page_first);
+  for (uint32_t i = system_page_first + 1; i <= system_page_last; ++i) {
+    rex::memory::PageAccess access = restored_access(i);
+    if (access != run_access) {
+      rex::memory::Protect(protect_base + run_first * system_page_size_,
+                           (i - run_first) * system_page_size_, run_access);
+      run_first = i;
+      run_access = access;
+    }
+  }
+  rex::memory::Protect(protect_base + run_first * system_page_size_,
+                       (system_page_last + 1 - run_first) * system_page_size_, run_access);
 }
 
 bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> global_lock_locked_once,
