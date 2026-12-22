@@ -15,7 +15,7 @@
 #include <cstring>
 #include <utility>
 
-#if defined(__linux__)
+#if !defined(_WIN32)
 #include <dlfcn.h>
 #include <execinfo.h>
 #endif
