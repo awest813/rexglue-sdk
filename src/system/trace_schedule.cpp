@@ -101,7 +101,11 @@ void StartTraceScheduler(IGraphicsSystem* graphics_system) {
   g_scheduler = new TraceScheduler();
   g_scheduler->thread = std::thread([graphics_system, start_ms, stop_ms]() {
 #if !REX_PLATFORM_WIN32
+#if defined(__APPLE__)
+    pthread_setname_np("TraceSchedule");
+#else
     pthread_setname_np(pthread_self(), "TraceSchedule");
+#endif
 #endif
     TraceScheduler& s = *g_scheduler;
     std::unique_lock<std::mutex> lock(s.mutex);

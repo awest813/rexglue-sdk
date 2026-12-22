@@ -132,7 +132,11 @@ void StartStallWatchdog() {
 
   std::thread([]() {
 #if !REX_PLATFORM_WIN32
+#if defined(__APPLE__)
+    pthread_setname_np("Stall watchdog");
+#else
     pthread_setname_np(pthread_self(), "Stall watchdog");
+#endif
 #endif
     bool watchdog_fired = false;
     for (;;) {

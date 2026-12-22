@@ -83,7 +83,11 @@ void StartScriptExitMonitor(ui::WindowedAppContext* app_context, ui::Window* win
   g_monitor = new ScriptExitMonitor();
   g_monitor->thread = std::thread([app_context, window, delay_ms]() {
 #if !REX_PLATFORM_WIN32
+#if defined(__APPLE__)
+    pthread_setname_np("ScriptExit");
+#else
     pthread_setname_np(pthread_self(), "ScriptExit");
+#endif
 #endif
     ScriptExitMonitor& m = *g_monitor;
     std::unique_lock<std::mutex> lock(m.mutex);

@@ -239,7 +239,11 @@ void StartScreenshotScheduler(IGraphicsSystem* graphics_system) {
   g_scheduler->thread =
       std::thread([graphics_system, schedule = std::move(schedule)]() {
 #if !REX_PLATFORM_WIN32
+#if defined(__APPLE__)
+        pthread_setname_np("Screenshot");
+#else
         pthread_setname_np(pthread_self(), "Screenshot");
+#endif
 #endif
         // Cleared on every exit path: completion, and early stop (shutdown) -
         // in the latter case nothing should keep waiting on it.
@@ -338,7 +342,11 @@ void StartHostScreenshotScheduler(ui::Presenter* presenter) {
   g_host_schedule_pending.store(true, std::memory_order_release);
   g_host_scheduler->thread = std::thread([presenter, schedule = std::move(schedule)]() {
 #if !REX_PLATFORM_WIN32
+#if defined(__APPLE__)
+    pthread_setname_np("HostScreenshot");
+#else
     pthread_setname_np(pthread_self(), "HostScreenshot");
+#endif
 #endif
     struct PendingClear {
       ~PendingClear() { g_host_schedule_pending.store(false, std::memory_order_release); }
