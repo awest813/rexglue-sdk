@@ -73,6 +73,9 @@ class SharedMemory {
                                uint64_t callback_argument);
   // Unregisters previously registered watched memory range.
   void UnwatchMemoryRange(WatchHandle handle);
+  // Returns whether every page in [start, start + length) is currently valid
+  // in GPU shared memory (protected so a CPU write will fire watches).
+  bool IsRangeValid(uint32_t start, uint32_t length) const;
 
   // Checks if the range has been updated, uploads new data if needed and
   // ensures the host GPU memory backing the range are resident. Returns true if

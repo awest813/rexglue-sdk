@@ -113,6 +113,9 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   X_INPUT_STATE merged = {};
 
   for (auto& driver : drivers_) {
+    // When a physical controller already responded for this user slot, keep
+    // MnK from capturing the mouse and injecting right-stick camera jitter.
+    driver->SetSuppressMouseCapture(!first_result);
     X_INPUT_STATE state = {};
     X_RESULT result = driver->GetState(user_index, &state);
     if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
@@ -198,7 +201,7 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
     if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
       any_connected = true;
     }
-    if (result == X_ERROR_SUCCESS || result == X_ERROR_EMPTY) {
+    if (result == X_ERROR_SUCCESS) {
       return result;
     }
   }

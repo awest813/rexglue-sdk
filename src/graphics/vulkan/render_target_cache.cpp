@@ -1510,9 +1510,13 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
 
           // At draw resolution scale the copy wrote only the scaled resolve
-          // buffer, so produce the 1x image in shared memory from it as well.
+          // buffer. Only produce the 1x downscaled copy in shared memory when
+          // the resolve may be read back on the CPU; GPU-only targets (frontbuffers,
+          // shadow maps, HDR buffers) are sampled directly from the scaled buffer.
           bool shared_memory_copy_written = false;
-          if (draw_resolution_scaled) {
+          if (draw_resolution_scaled &&
+              command_processor_.ShouldReadbackResolve(resolve_info.copy_dest_extent_start,
+                                                       resolve_info)) {
             shared_memory_copy_written = command_processor_.DownscaleResolveToSharedMemory(
                 resolve_info, resolve_info.copy_dest_extent_start,
                 resolve_info.copy_dest_extent_length);

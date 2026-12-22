@@ -200,6 +200,7 @@ class CommandProcessor {
   // Called periodically while the ring is empty, so work owed to the guest
   // (results the GPU is still producing) can be completed without blocking.
   virtual void OnIdleSpin() {}
+  virtual bool HasPendingIdleWork() const { return false; }
   virtual void ReturnFromWait();
 
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);

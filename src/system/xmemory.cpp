@@ -761,10 +761,11 @@ bool Memory::HandleResolveReadWatchFault(uint32_t virtual_address, bool is_write
   }
   if (guest && !is_write && watch->guest_read_traces < 2) {
     ++watch->guest_read_traces;
-    void* frames[16];
-    int frame_count = backtrace(frames, 16);
     REXSYS_WARN("RBREAD dest={:08X} guest read at +{:#X} on thread {:#X}", watch->base,
                 physical_address - watch->base, rex::thread::current_thread_id());
+#if !defined(_WIN32)
+    void* frames[16];
+    int frame_count = backtrace(frames, 16);
     for (int i = 0; i < frame_count; ++i) {
       Dl_info info;
       if (dladdr(frames[i], &info) && info.dli_sname) {
@@ -775,6 +776,7 @@ bool Memory::HandleResolveReadWatchFault(uint32_t virtual_address, bool is_write
                     uintptr_t(frames[i]) - uintptr_t(info.dli_fbase));
       }
     }
+#endif
   }
   if (is_write) {
     // A page restored to read-only still carries a write watch; let the usual

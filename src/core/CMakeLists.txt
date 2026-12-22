@@ -89,8 +89,10 @@ target_include_directories(rexcore PRIVATE
     ${PROJECT_SOURCE_DIR}/thirdparty/cli11/include
 )
 
-if(UNIX)
+if(UNIX AND NOT APPLE)
     target_link_libraries(rexcore PRIVATE pthread rt dl)
+elseif(APPLE)
+    target_link_libraries(rexcore PRIVATE pthread dl)
 endif()
 
 target_link_libraries(rexcore

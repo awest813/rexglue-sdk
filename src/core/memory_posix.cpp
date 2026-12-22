@@ -454,7 +454,11 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
   if (ret < 0) {
     return kFileMappingHandleInvalid;
   }
+#if REX_PLATFORM_MAC
+  if (ftruncate(ret, static_cast<off_t>(length)) != 0) {
+#else
   if (ftruncate64(ret, static_cast<off_t>(length)) != 0) {
+#endif
     close(ret);
     shm_unlink(full_path.c_str());
     return kFileMappingHandleInvalid;
@@ -494,8 +498,13 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
   }
 
   uint32_t prot = ToPosixProtectFlags(access);
+#if REX_PLATFORM_MAC
+  void* result = mmap(base_address, length, prot, flags, static_cast<int>(handle),
+                      static_cast<off_t>(file_offset));
+#else
   void* result = mmap64(base_address, length, prot, flags, static_cast<int>(handle),
                         static_cast<off_t>(file_offset));
+#endif
   if (result == MAP_FAILED) {
     return nullptr;
   }

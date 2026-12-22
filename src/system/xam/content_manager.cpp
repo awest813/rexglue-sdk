@@ -202,23 +202,46 @@ X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid, XCONTENT_AGGREGAT
       ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
   auto parent_path = header_path.parent_path();
 
-  if (!std::filesystem::exists(parent_path)) {
-    if (!std::filesystem::create_directories(parent_path)) {
+  std::error_code ec;
+  if (!std::filesystem::exists(parent_path, ec)) {
+    if (!std::filesystem::create_directories(parent_path, ec) && ec) {
       return X_ERROR_ACCESS_DENIED;
     }
   }
 
-  rex::filesystem::CreateEmptyFile(header_path);
-
-  auto file = rex::filesystem::OpenFile(header_path, "wb");
+  // Write to a sibling temp file and rename so a crash or disk-full mid-write
+  // never leaves a truncated 0-byte .header that hides an existing save.
+  auto temp_path = header_path;
+  temp_path += ".tmp";
+  auto file = rex::filesystem::OpenFile(temp_path, "wb");
   if (!file) {
     return X_ERROR_FILE_NOT_FOUND;
   }
-  fwrite(&data, 1, sizeof(XCONTENT_AGGREGATE_DATA), file);
-  if (license_mask != 0) {
-    fwrite(&license_mask, 1, sizeof(license_mask), file);
+  bool ok = fwrite(&data, 1, sizeof(XCONTENT_AGGREGATE_DATA), file) ==
+            sizeof(XCONTENT_AGGREGATE_DATA);
+  if (ok && license_mask != 0) {
+    ok = fwrite(&license_mask, 1, sizeof(license_mask), file) == sizeof(license_mask);
   }
-  fclose(file);
+  if (ok) {
+    ok = fflush(file) == 0;
+  }
+  if (fclose(file) != 0) {
+    ok = false;
+  }
+  if (!ok) {
+    std::filesystem::remove(temp_path, ec);
+    return X_ERROR_ACCESS_DENIED;
+  }
+  std::filesystem::rename(temp_path, header_path, ec);
+  if (ec) {
+    std::filesystem::remove(header_path, ec);
+    ec.clear();
+    std::filesystem::rename(temp_path, header_path, ec);
+    if (ec) {
+      std::filesystem::remove(temp_path, ec);
+      return X_ERROR_ACCESS_DENIED;
+    }
+  }
   return X_ERROR_SUCCESS;
 }
 
@@ -237,8 +260,9 @@ X_RESULT ContentManager::ReadContentHeaderFile(const std::string_view file_name,
     return X_ERROR_FILE_NOT_FOUND;
   }
 
-  auto file_size = std::filesystem::file_size(header_file_path);
-  if (file_size < header_size) {
+  std::error_code ec;
+  auto file_size = std::filesystem::file_size(header_file_path, ec);
+  if (ec || file_size < header_size) {
     fclose(file);
     return X_ERROR_FILE_NOT_FOUND;
   }
@@ -555,18 +579,25 @@ static X_RESULT ExtractEntry(rex::filesystem::Entry* entry,
   while (remaining > 0) {
     size_t bytes_read = 0;
     size_t to_read = std::min(remaining, kBufferSize);
-    in_file->ReadSync(std::span<uint8_t>(buffer.get(), to_read), offset, &bytes_read);
-    if (bytes_read == 0) {
-      break;
+    X_STATUS read_status =
+        in_file->ReadSync(std::span<uint8_t>(buffer.get(), to_read), offset, &bytes_read);
+    if (read_status != X_STATUS_SUCCESS || bytes_read == 0) {
+      fclose(out_file);
+      in_file->Destroy();
+      return X_ERROR_ACCESS_DENIED;
     }
-    fwrite(buffer.get(), 1, bytes_read, out_file);
+    if (fwrite(buffer.get(), 1, bytes_read, out_file) != bytes_read) {
+      fclose(out_file);
+      in_file->Destroy();
+      return X_ERROR_ACCESS_DENIED;
+    }
     offset += bytes_read;
     remaining -= bytes_read;
   }
 
-  fclose(out_file);
+  const bool closed_ok = (fclose(out_file) == 0);
   in_file->Destroy();
-  return X_ERROR_SUCCESS;
+  return closed_ok ? X_ERROR_SUCCESS : X_ERROR_ACCESS_DENIED;
 }
 
 X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_path) {
@@ -623,6 +654,7 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
   // Extract all files breadth-first
   auto* root = device->ResolvePath("");
   if (!root) {
+    std::filesystem::remove_all(install_path, ec);
     return X_ERROR_ACCESS_DENIED;
   }
 
@@ -639,6 +671,7 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
 
     auto result = ExtractEntry(entry, install_path);
     if (result != X_ERROR_SUCCESS) {
+      std::filesystem::remove_all(install_path, ec);
       return result;
     }
   }
@@ -652,7 +685,11 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
   }
 
   // Write .header file
-  return WriteContentHeaderFile(0, content_data, license_mask);
+  auto header_result = WriteContentHeaderFile(0, content_data, license_mask);
+  if (header_result != X_ERROR_SUCCESS) {
+    std::filesystem::remove_all(install_path, ec);
+  }
+  return header_result;
 }
 
 }  // namespace xam

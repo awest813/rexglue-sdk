@@ -124,8 +124,8 @@ u32 XamContentAggregateCreateEnumerator_entry(u64 xuid, u32 device_id, u32 conte
         }
       }
 
-      // Also get common content (xuid=0)
-      if (userxuid != 0) {
+      // Also get common content (xuid=0); when xuid is already 0 it was listed above.
+      if (userxuid != 0 && xuid != 0) {
         auto common_datas = REX_KERNEL_STATE()->content_manager()->ListContent(
             static_cast<uint32_t>(DummyDeviceId::HDD), 0, content_type_enum, title_id);
         for (const auto& content_data : common_datas) {

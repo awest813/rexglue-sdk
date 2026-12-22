@@ -247,6 +247,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   // buffer, within the destination rectangle only. Returns whether it ran.
   bool DownscaleResolveToSharedMemory(const draw_util::ResolveInfo& resolve_info,
                                       uint32_t extent_start, uint32_t extent_length);
+  bool ShouldReadbackResolve(uint32_t written_address,
+                             const draw_util::ResolveInfo& resolve_info) const;
   void SetViewport(const VkViewport& viewport);
   void SetScissor(const VkRect2D& scissor);
 
@@ -495,6 +497,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool DeferGuestFenceWrite(uint32_t address, uint32_t value) override;
   void PrepareForWait() override;
   void OnIdleSpin() override;
+  bool HasPendingIdleWork() const override {
+    return !pending_readback_installs_.empty() || !deferred_fence_writes_.empty();
+  }
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
   static constexpr size_t kMaxReadbackBuffers = 256;
   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
@@ -811,6 +816,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::unordered_map<uint64_t, ReadbackBuffer> memexport_readback_buffers_;
   std::vector<PendingReadbackInstall> pending_readback_installs_;
   std::vector<DeferredFenceWrite> deferred_fence_writes_;
+  std::array<uint32_t, 4> recent_swap_frontbuffer_ptrs_{};
+  size_t recent_swap_frontbuffer_next_ = 0;
 
   // The current dynamic state of the graphics pipeline bind point. Note that
   // binding any pipeline to the bind point with static state (even if it's

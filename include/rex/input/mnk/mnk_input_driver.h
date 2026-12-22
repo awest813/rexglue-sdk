@@ -14,6 +14,7 @@
 #include <rex/ui/window.h>
 #include <rex/ui/window_listener.h>
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <queue>
@@ -38,6 +39,9 @@ class MnkInputDriver final : public InputDriver,
                         X_INPUT_KEYSTROKE* out_keystroke) override;
 
   void OnWindowAvailable(rex::ui::Window* window) override;
+  void SetSuppressMouseCapture(bool suppress) override {
+    suppress_mouse_capture_.store(suppress, std::memory_order_relaxed);
+  }
 
   // WindowInputListener
   void OnKeyDown(rex::ui::KeyEvent& e) override;
@@ -75,6 +79,7 @@ class MnkInputDriver final : public InputDriver,
   rex::ui::Window::CursorVisibility precapture_cursor_visibility_ =
       rex::ui::Window::CursorVisibility::kVisible;
   bool has_focus_ = true;
+  std::atomic<bool> suppress_mouse_capture_{false};
 
   // Keystroke queue
   std::queue<X_INPUT_KEYSTROKE> keystroke_queue_;

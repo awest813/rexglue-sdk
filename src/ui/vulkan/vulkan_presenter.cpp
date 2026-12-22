@@ -40,6 +40,9 @@
 #if REX_PLATFORM_GNU_LINUX
 #include <rex/ui/surface_gnulinux.h>
 #endif
+#if REX_PLATFORM_MAC
+#include <rex/ui/surface_mac.h>
+#endif
 #if REX_PLATFORM_WIN32
 #include <rex/ui/surface_win.h>
 #endif
@@ -421,6 +424,11 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
 #if REX_PLATFORM_GNU_LINUX
   if (instance_extensions.ext_KHR_xcb_surface) {
     type_flags |= Surface::kTypeFlag_XcbWindow;
+  }
+#endif
+#if REX_PLATFORM_MAC
+  if (instance_extensions.ext_EXT_metal_surface) {
+    type_flags |= Surface::kTypeFlag_MacOSMetalLayer;
   }
 #endif
 #if REX_PLATFORM_WIN32
@@ -805,6 +813,18 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
       } break;
 #endif
+#if REX_PLATFORM_MAC
+      case Surface::kTypeIndex_MacOSMetalLayer: {
+        auto& mac_metal_surface = static_cast<const MacOSMetalLayerSurface&>(new_surface);
+        VkMetalSurfaceCreateInfoEXT surface_create_info;
+        surface_create_info.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
+        surface_create_info.pNext = nullptr;
+        surface_create_info.flags = 0;
+        surface_create_info.pLayer = mac_metal_surface.layer();
+        vulkan_surface_create_result = ifn.vkCreateMetalSurfaceEXT(
+            instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+      } break;
+#endif
 #if REX_PLATFORM_WIN32
       case Surface::kTypeIndex_Win32Hwnd: {
         auto& win32_hwnd_surface = static_cast<const Win32HwndSurface&>(new_surface);
@@ -1018,7 +1038,11 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     paint_context_.swapchain_framebuffers.emplace_back(image_view, framebuffer);
   }
 
-  is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
+  // With triple-buffered swapchains (3+ images), presenting directly from the
+  // guest output thread stays tear-free (FIFO) without routing every frame
+  // through the UI message loop (which throttles Intel Arc on Windows to 15-20 FPS).
+  is_vsync_implicit_out =
+      paint_context_.swapchain_is_fifo && paint_context_.swapchain_framebuffers.size() < 3;
   return SurfacePaintConnectResult::kSuccess;
 }
 

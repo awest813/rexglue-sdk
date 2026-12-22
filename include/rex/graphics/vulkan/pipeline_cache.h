@@ -370,6 +370,7 @@ class VulkanPipelineCache {
   void CreationThread(size_t thread_index);
   void CreateQueuedPipelinesOnProcessorThread();
   void ProcessDeferredPipelineDestructions(bool force_all);
+  void SaveDriverPipelineCache();
 
   VulkanCommandProcessor& command_processor_;
   const RegisterFile& register_file_;
@@ -432,6 +433,10 @@ class VulkanPipelineCache {
   // Currently open shader storage path.
   std::filesystem::path shader_storage_cache_root_;
   uint32_t shader_storage_title_id_ = 0;
+
+  // Driver-level Vulkan pipeline binary cache persisted alongside .vk.xpso.
+  VkPipelineCache vk_pipeline_cache_ = VK_NULL_HANDLE;
+  std::filesystem::path vk_pipeline_cache_path_;
 
   // Shader storage output stream, for preload in the next emulator runs.
   FILE* shader_storage_file_ = nullptr;

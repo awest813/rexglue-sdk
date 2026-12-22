@@ -651,6 +651,10 @@ bool Presenter::RefreshGuestOutput(
   return is_active;
 }
 
+void Presenter::RefreshGuestOutputPaintConfigFromCVar() {
+  SetGuestOutputPaintConfigFromUIThread(BuildGuestOutputPaintConfigFromCVar());
+}
+
 void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConfig& new_config) {
   // For simplicity, this may be called externally repeatedly.
   // Lock the mutex only when something has been modified, and also don't

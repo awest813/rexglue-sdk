@@ -58,6 +58,11 @@ function(rexglue_configure_target target_name)
             INSTALL_RPATH "$ORIGIN"
             BUILD_WITH_INSTALL_RPATH ON
         )
+    elseif(APPLE)
+        set_target_properties(${target_name} PROPERTIES
+            INSTALL_RPATH "@loader_path;@executable_path;@executable_path/../Frameworks"
+            BUILD_WITH_INSTALL_RPATH ON
+        )
     endif()
 
     rexglue_apply_target_settings(${target_name})
@@ -143,6 +148,11 @@ function(rexglue_configure_module_target target_name)
     if(UNIX AND NOT APPLE)
         set_target_properties(${target_name} PROPERTIES
             INSTALL_RPATH "$ORIGIN"
+            BUILD_WITH_INSTALL_RPATH ON
+        )
+    elseif(APPLE)
+        set_target_properties(${target_name} PROPERTIES
+            INSTALL_RPATH "@loader_path;@executable_path;@executable_path/../Frameworks"
             BUILD_WITH_INSTALL_RPATH ON
         )
     endif()

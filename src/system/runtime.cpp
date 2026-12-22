@@ -433,40 +433,59 @@ void Runtime::InstallContentPackages() {
   }
   auto* content_manager = kernel_state_->content_manager();
   const uint32_t title_id = kernel_state_->title_id();
+  const std::filesystem::path source_path = rex::to_path(source);
+  auto is_stfs_package = [](const std::filesystem::path& path) {
+    auto file = rex::filesystem::OpenFile(path, "rb");
+    if (!file) {
+      return false;
+    }
+    char magic[4] = {};
+    const size_t n = fread(magic, 1, sizeof(magic), file);
+    fclose(file);
+    if (n != sizeof(magic)) {
+      return false;
+    }
+    const std::string_view head(magic, sizeof(magic));
+    return head == "LIVE" || head == "CON " || head == "PIRS";
+  };
   std::vector<std::filesystem::path> packages;
   std::error_code ec;
-  if (std::filesystem::is_directory(source, ec)) {
-    // Only the files at the top level: a subdirectory is a set of alternatives
-    // to choose between, not something to install wholesale.
-    for (const auto& entry : std::filesystem::directory_iterator(source, ec)) {
-      if (entry.is_regular_file(ec)) {
+  if (std::filesystem::is_directory(source_path, ec)) {
+    // Only STFS packages at the top level: subdirectories hold alternatives
+    // to choose between, and non-package files (e.g. README.txt) are skipped.
+    for (const auto& entry : std::filesystem::directory_iterator(source_path, ec)) {
+      if (entry.is_regular_file(ec) && is_stfs_package(entry.path())) {
         packages.push_back(entry.path());
       }
     }
     std::sort(packages.begin(), packages.end());
   } else {
-    packages.emplace_back(source);
+    packages.push_back(source_path);
   }
   uint32_t installed = 0, present = 0, failed = 0;
   for (const auto& package : packages) {
+    const std::string file_name = rex::path_to_utf8(package.filename());
     system::xam::XCONTENT_AGGREGATE_DATA data;
     data.content_type = system::XContentType::kMarketplaceContent;
     data.title_id = title_id;
     data.xuid = 0;
-    data.set_file_name(rex::path_to_utf8(package.filename()));
-    if (content_manager->ContentExists(0, data)) {
+    data.set_file_name(file_name);
+    system::xam::XCONTENT_AGGREGATE_DATA existing_header;
+    if (content_manager->ContentExists(0, data) &&
+        content_manager->ReadContentHeaderFile(
+            file_name, 0, title_id, system::XContentType::kMarketplaceContent, existing_header) ==
+            X_ERROR_SUCCESS) {
       ++present;
       continue;
     }
     const X_RESULT result = content_manager->InstallContent(package);
     if (result == X_ERROR_SUCCESS) {
       ++installed;
-      REXSYS_INFO("Installed content package '{}' for title {:08X}",
-                  rex::path_to_utf8(package.filename()), title_id);
+      REXSYS_INFO("Installed content package '{}' for title {:08X}", file_name, title_id);
     } else {
       ++failed;
-      REXSYS_ERROR("Content package '{}' could not be installed: {:08X}", package.string(),
-                   result);
+      REXSYS_ERROR("Content package '{}' could not be installed: {:08X}",
+                   rex::path_to_utf8(package), result);
     }
   }
   REXSYS_INFO("--install_content '{}': {} installed, {} already present, {} failed", source,

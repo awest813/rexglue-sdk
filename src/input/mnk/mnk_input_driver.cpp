@@ -199,8 +199,12 @@ X_RESULT MnkInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
 
   double sensitivity = REXCVAR_GET(mnk_sensitivity);
   constexpr double kBaseScale = 200.0;
-  int32_t rx = static_cast<int32_t>(mouse_dx_ * sensitivity * kBaseScale);
-  int32_t ry = static_cast<int32_t>(-mouse_dy_ * sensitivity * kBaseScale);
+  int32_t rx = 0;
+  int32_t ry = 0;
+  if (!suppress_mouse_capture_.load(std::memory_order_relaxed)) {
+    rx = static_cast<int32_t>(mouse_dx_ * sensitivity * kBaseScale);
+    ry = static_cast<int32_t>(-mouse_dy_ * sensitivity * kBaseScale);
+  }
   mouse_dx_ = 0;
   mouse_dy_ = 0;
 
@@ -277,7 +281,9 @@ void MnkInputDriver::UpdateMouseCapture() {
   if (!attached_window_)
     return;
 
-  bool should_capture = IsEnabled() && has_focus_ && is_active();
+  bool should_capture =
+      IsEnabled() && has_focus_ && is_active() &&
+      !suppress_mouse_capture_.load(std::memory_order_relaxed);
 
   if (should_capture && !mouse_captured_) {
     mouse_captured_ = true;

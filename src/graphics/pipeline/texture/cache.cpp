@@ -851,6 +851,27 @@ TextureCache::Texture::~Texture() {
 void TextureCache::Texture::MakeUpToDateAndWatch(
     const std::unique_lock<std::recursive_mutex>& global_lock, bool base, bool mips) {
   SharedMemory& shared_memory = texture_cache().shared_memory();
+  // If the CPU invalidated pages of this texture between upload and watching,
+  // registering a watch now would never fire and would leave the texture stale.
+  // Leave it outdated so the next draw re-uploads and re-protects the pages.
+  // Skip this check for scaled-resolve textures: their data lives in the
+  // separate scaled resolve buffer, so RangeWrittenByGpuOutsideBuffer
+  // intentionally leaves shared_memory's valid bits cleared.
+  if (!key().scaled_resolve) {
+    bool stays_outdated = false;
+    if (base && base_outdated_ &&
+        !shared_memory.IsRangeValid(key().base_page << 12, GetGuestBaseSize())) {
+      stays_outdated = true;
+    }
+    if (mips && mips_outdated_ &&
+        !shared_memory.IsRangeValid(key().mip_page << 12, GetGuestMipsSize())) {
+      stays_outdated = true;
+    }
+    if (stays_outdated) {
+      texture_cache().texture_became_outdated_.store(true, std::memory_order_release);
+      return;
+    }
+  }
   if (base && base_outdated_) {
     assert_not_zero(GetGuestBaseSize());
     base_outdated_ = false;

@@ -29,6 +29,8 @@
 
 #if REX_PLATFORM_WIN32
 #include <rex/ui/surface_win.h>
+#elif REX_PLATFORM_MAC
+#include <rex/ui/surface_mac.h>
 #else
 #include <X11/Xlib-xcb.h>
 #include <rex/ui/surface_gnulinux.h>
@@ -130,6 +132,9 @@ WindowSDL::~WindowSDL() {
 bool WindowSDL::OpenImpl() {
   // SDL window coordinates are physical pixels on Windows and X11.
   SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
+#if REX_PLATFORM_MAC
+  flags |= SDL_WINDOW_METAL;
+#endif
   if (REXCVAR_GET(start_minimized)) {
     // The window is created hidden, so SDL records this as a pending flag and
     // issues the real minimize request when SDL_ShowWindow maps the window.
@@ -330,6 +335,14 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
         SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, nullptr));
     if (hwnd) {
       return std::make_unique<Win32HwndSurface>(hinstance, hwnd);
+    }
+  }
+#elif REX_PLATFORM_MAC
+  (void)props;
+  if (allowed_types & Surface::kTypeFlag_MacOSMetalLayer) {
+    auto surface = std::make_unique<MacOSMetalLayerSurface>(sdl_window_);
+    if (surface->layer()) {
+      return surface;
     }
   }
 #else

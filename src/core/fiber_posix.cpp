@@ -12,6 +12,11 @@
 #include <rex/platform.h>
 #if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
 
+#if REX_PLATFORM_MAC
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
 #include <rex/thread/fiber.h>
 
 #include <cassert>
@@ -83,5 +88,9 @@ void Fiber::Destroy() {
 }
 
 }  // namespace rex::thread
+
+#if REX_PLATFORM_MAC
+#pragma clang diagnostic pop
+#endif
 
 #endif  // REX_PLATFORM_LINUX || REX_PLATFORM_MAC

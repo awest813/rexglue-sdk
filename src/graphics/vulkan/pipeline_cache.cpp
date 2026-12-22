@@ -419,6 +419,54 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   auto pipeline_storage_file_path =
       shader_storage_shareable_root /
       fmt::format("{:08X}.{}.vk.xpso", title_id, edram_fragment_shader_interlock ? "fsi" : "fbo");
+  // Load or create a persistent Vulkan driver pipeline cache (ISA binaries)
+  // so startup preload and runtime pipeline creation avoid full SPIR-V -> ISA
+  // recompilation stalls.
+  vk_pipeline_cache_path_ =
+      shader_storage_shareable_root /
+      fmt::format("{:08X}.{}.vk.drivercache", title_id,
+                  edram_fragment_shader_interlock ? "fsi" : "fbo");
+  {
+    const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+    const VkDevice device = vulkan_device->device();
+    if (vk_pipeline_cache_ != VK_NULL_HANDLE) {
+      dfn.vkDestroyPipelineCache(device, vk_pipeline_cache_, nullptr);
+      vk_pipeline_cache_ = VK_NULL_HANDLE;
+    }
+    std::vector<uint8_t> initial_cache_data;
+    if (FILE* cache_file = rex::filesystem::OpenFile(vk_pipeline_cache_path_, "rb")) {
+      if (rex::filesystem::Seek(cache_file, 0, SEEK_END)) {
+        int64_t cache_size = rex::filesystem::Tell(cache_file);
+        if (cache_size > 0 && cache_size <= (256 * 1024 * 1024) &&
+            rex::filesystem::Seek(cache_file, 0, SEEK_SET)) {
+          initial_cache_data.resize(size_t(cache_size));
+          initial_cache_data.resize(
+              fread(initial_cache_data.data(), 1, initial_cache_data.size(), cache_file));
+        }
+      }
+      fclose(cache_file);
+    }
+    VkPipelineCacheCreateInfo cache_create_info = {};
+    cache_create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    cache_create_info.initialDataSize = initial_cache_data.size();
+    cache_create_info.pInitialData =
+        initial_cache_data.empty() ? nullptr : initial_cache_data.data();
+    VkResult cache_res =
+        dfn.vkCreatePipelineCache(device, &cache_create_info, nullptr, &vk_pipeline_cache_);
+    if (cache_res != VK_SUCCESS && !initial_cache_data.empty()) {
+      cache_create_info.initialDataSize = 0;
+      cache_create_info.pInitialData = nullptr;
+      cache_res =
+          dfn.vkCreatePipelineCache(device, &cache_create_info, nullptr, &vk_pipeline_cache_);
+    }
+    if (cache_res == VK_SUCCESS) {
+      REXGPU_INFO("VulkanPipelineCache: driver pipeline cache ready ({} bytes loaded)",
+                  initial_cache_data.size());
+    } else {
+      vk_pipeline_cache_ = VK_NULL_HANDLE;
+    }
+  }
   pipeline_storage_file_ = rex::filesystem::OpenFile(pipeline_storage_file_path, "a+b");
   if (!pipeline_storage_file_) {
     REXGPU_ERROR(
@@ -499,9 +547,11 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     }
   }
 
-  // Initialize the Xenos shader storage stream.
+  // Initialize the Xenos shader storage stream. Keep Vulkan's shader file
+  // separate from Direct3D 12's ({title}.xsh) so switching backends never
+  // truncates the other renderer's cache.
   auto shader_storage_file_path =
-      shader_storage_shareable_root / fmt::format("{:08X}.xsh", title_id);
+      shader_storage_shareable_root / fmt::format("{:08X}.vk.xsh", title_id);
   shader_storage_file_ = rex::filesystem::OpenFile(shader_storage_file_path, "a+b");
   if (!shader_storage_file_) {
     REXGPU_ERROR(
@@ -596,6 +646,11 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     if (find_it != pipelines_.end()) {
       continue;
     }
+    if (!shaders_.contains(pipeline_description.vertex_shader_hash) ||
+        (pipeline_description.pixel_shader_hash &&
+         !shaders_.contains(pipeline_description.pixel_shader_hash))) {
+      continue;
+    }
     auto& pipeline = *pipelines_.emplace(pipeline_description, Pipeline()).first;
     PipelineCreationArguments creation_arguments;
     if (!TryGetPipelineCreationArgumentsForDescription(pipeline_description, &pipeline,
@@ -685,6 +740,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       startup_loading_ = false;
     }
+    SaveDriverPipelineCache();
   }
 
   // If any pipeline descriptions were corrupted (or the whole file has excess
@@ -714,7 +770,58 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   storage_write_thread_->set_name("Vulkan Storage writer");
 }
 
+void VulkanPipelineCache::SaveDriverPipelineCache() {
+  if (vk_pipeline_cache_ == VK_NULL_HANDLE || vk_pipeline_cache_path_.empty()) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  size_t data_size = 0;
+  if (dfn.vkGetPipelineCacheData(device, vk_pipeline_cache_, &data_size, nullptr) != VK_SUCCESS ||
+      data_size == 0) {
+    return;
+  }
+  std::vector<uint8_t> data(data_size);
+  if (dfn.vkGetPipelineCacheData(device, vk_pipeline_cache_, &data_size, data.data()) !=
+          VK_SUCCESS ||
+      data_size == 0) {
+    return;
+  }
+  auto tmp_path = vk_pipeline_cache_path_;
+  tmp_path += ".tmp";
+  FILE* f = rex::filesystem::OpenFile(tmp_path, "wb");
+  if (!f) {
+    return;
+  }
+  bool ok = (fwrite(data.data(), 1, data_size, f) == data_size) && (fflush(f) == 0);
+  if (fclose(f) != 0) {
+    ok = false;
+  }
+  std::error_code ec;
+  if (ok) {
+    std::filesystem::rename(tmp_path, vk_pipeline_cache_path_, ec);
+    if (ec) {
+      std::filesystem::remove(vk_pipeline_cache_path_, ec);
+      ec.clear();
+      std::filesystem::rename(tmp_path, vk_pipeline_cache_path_, ec);
+    }
+  }
+  if (!ok || ec) {
+    std::filesystem::remove(tmp_path, ec);
+  }
+}
+
 void VulkanPipelineCache::ShutdownShaderStorage() {
+  SaveDriverPipelineCache();
+  if (vk_pipeline_cache_ != VK_NULL_HANDLE) {
+    const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+    vulkan_device->functions().vkDestroyPipelineCache(vulkan_device->device(), vk_pipeline_cache_,
+                                                      nullptr);
+    vk_pipeline_cache_ = VK_NULL_HANDLE;
+  }
+  vk_pipeline_cache_path_.clear();
+
   if (storage_write_thread_) {
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
@@ -760,32 +867,10 @@ void VulkanPipelineCache::EndSubmission() {
   }
 
   if (!creation_threads_.empty()) {
-    bool startup_loading = false;
-    {
-      std::lock_guard<std::mutex> lock(creation_request_lock_);
-      startup_loading = startup_loading_;
-    }
-    if (startup_loading) {
-      creation_request_cond_.notify_one();
-    } else {
-      // Help worker threads on the processor thread to reduce warm-up latency.
-      CreateQueuedPipelinesOnProcessorThread();
-      bool await_creation_completion_event;
-      {
-        std::lock_guard<std::mutex> lock(creation_request_lock_);
-        // The queue is empty because of CreateQueuedPipelinesOnProcessorThread,
-        // only check in-flight creation by worker threads.
-        await_creation_completion_event = creation_threads_busy_ != 0;
-        if (await_creation_completion_event) {
-          creation_completion_event_->Reset();
-          creation_completion_set_event_ = true;
-        }
-      }
-      if (await_creation_completion_event) {
-        creation_request_cond_.notify_one();
-        rex::thread::Wait(creation_completion_event_.get(), false);
-      }
-    }
+    // Wake background pipeline creation workers without stalling the GPU
+    // command processor thread; placeholder pipelines keep draws valid until
+    // the real pipeline is atomically swapped in on a subsequent frame.
+    creation_request_cond_.notify_all();
   }
 
   ProcessDeferredPipelineDestructions(false);
@@ -3486,7 +3571,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
   VkPipeline pipeline;
-  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
+  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, vk_pipeline_cache_, 1,
                                                          &pipeline_create_info, nullptr, &pipeline);
   if (create_result != VK_SUCCESS) {
     uint64_t ps_hash = creation_arguments.pixel_shader

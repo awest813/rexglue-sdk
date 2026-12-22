@@ -2472,6 +2472,20 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
+  if (frontbuffer_ptr != 0) {
+    bool known = false;
+    for (uint32_t ptr : recent_swap_frontbuffer_ptrs_) {
+      if (ptr == frontbuffer_ptr) {
+        known = true;
+        break;
+      }
+    }
+    if (!known) {
+      recent_swap_frontbuffer_ptrs_[recent_swap_frontbuffer_next_] = frontbuffer_ptr;
+      recent_swap_frontbuffer_next_ =
+          (recent_swap_frontbuffer_next_ + 1) % recent_swap_frontbuffer_ptrs_.size();
+    }
+  }
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
 
@@ -4737,6 +4751,36 @@ bool VulkanCommandProcessor::IssueCopy() {
   return IssueCopy_ReadbackResolvePath();
 }
 
+bool VulkanCommandProcessor::ShouldReadbackResolve(
+    uint32_t written_address, const draw_util::ResolveInfo& resolve_info) const {
+  ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
+  if (readback_mode == ReadbackResolveMode::kDisabled) {
+    return false;
+  }
+  // In fast readback mode, skip both 2x compute downscales and PCIe readbacks
+  // for targets that are strictly GPU-only / presentation-only (guest display
+  // frontbuffers, depth/shadow maps, and HDR float lighting buffers). This
+  // eliminates ~4-5 full-screen compute passes and ~10-15 MB/frame of PCIe
+  // traffic while preserving CPU-read color resolves (e.g. daylight field relight).
+  if (readback_mode == ReadbackResolveMode::kFast) {
+    for (uint32_t ptr : recent_swap_frontbuffer_ptrs_) {
+      if (ptr != 0 && written_address == ptr) {
+        return false;
+      }
+    }
+    const uint32_t dest_fmt = uint32_t(resolve_info.copy_dest_info.copy_dest_format);
+    if (resolve_info.rb_copy_control.copy_src_select >= 4 ||
+        dest_fmt == 22u /* k_2_10_10_10_FLOAT */ ||
+        dest_fmt == uint32_t(xenos::ColorFormat::k_16_FLOAT) ||
+        dest_fmt == uint32_t(xenos::ColorFormat::k_16_16_FLOAT) ||
+        dest_fmt == uint32_t(xenos::ColorFormat::k_16_16_16_16_FLOAT) ||
+        dest_fmt == uint32_t(xenos::ColorFormat::k_32_FLOAT)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -4775,7 +4819,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   }
 
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
-  if (readback_mode == ReadbackResolveMode::kDisabled) {
+  if (!ShouldReadbackResolve(written_address, readback_resolve_info)) {
     return true;
   }
 

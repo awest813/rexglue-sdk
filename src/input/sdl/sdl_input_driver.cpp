@@ -35,7 +35,26 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
       controllers_mutex_(),
       keystroke_states_() {}
 
-SDLInputDriver::~SDLInputDriver() {}
+SDLInputDriver::~SDLInputDriver() {
+  if (event_watch_registered_) {
+    SDL_RemoveEventWatch(EventWatchCallback, this);
+    event_watch_registered_ = false;
+  }
+}
+
+bool SDLCALL SDLInputDriver::EventWatchCallback(void* userdata, SDL_Event* event) {
+  if (!userdata || !event) {
+    assert_always();
+    return false;
+  }
+  const auto type = event->type;
+  if (type < SDL_EVENT_JOYSTICK_AXIS_MOTION || type >= SDL_EVENT_FINGER_DOWN) {
+    return false;
+  }
+  const auto driver = static_cast<SDLInputDriver*>(userdata);
+  driver->HandleEvent(*event);
+  return false;
+}
 
 X_STATUS SDLInputDriver::Setup() {
   if (!TestSDLVersion()) {
@@ -60,27 +79,10 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
 
       // With an event watch we will always get notified, even if the event queue
       // is full, which can happen if another subsystem does not clear its events.
-      SDL_AddEventWatch(
-          [](void* userdata, SDL_Event* event) -> bool {
-            if (!userdata || !event) {
-              assert_always();
-              return false;
-            }
-
-            const auto type = event->type;
-            if (type < SDL_EVENT_JOYSTICK_AXIS_MOTION || type >= SDL_EVENT_FINGER_DOWN) {
-              return false;
-            }
-
-            // If another part of rex uses another SDL subsystem that generates
-            // events, this may seem like a bad idea. They will however not
-            // subscribe to controller events so we get away with that.
-            const auto driver = static_cast<SDLInputDriver*>(userdata);
-            driver->HandleEvent(*event);
-
-            return false;
-          },
-          this);
+      if (!event_watch_registered_) {
+        SDL_AddEventWatch(EventWatchCallback, this);
+        event_watch_registered_ = true;
+      }
 
       // Initialize game controller subsystem
       if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -93,8 +95,13 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
       if (!REXCVAR_GET(hid_mappings_file).empty()) {
         std::filesystem::path mappings_path(REXCVAR_GET(hid_mappings_file));
         if (!std::filesystem::exists(mappings_path)) {
-          REXLOG_WARN("SDL GameControllerDB: file '{}' does not exist.",
-                      REXCVAR_GET(hid_mappings_file));
+          if (rex::cvar::HasNonDefaultValue("hid_mappings_file")) {
+            REXLOG_WARN("SDL GameControllerDB: file '{}' does not exist.",
+                        REXCVAR_GET(hid_mappings_file));
+          } else {
+            REXLOG_DEBUG("SDL GameControllerDB: optional file '{}' not present; using SDL built-in mappings.",
+                         REXCVAR_GET(hid_mappings_file));
+          }
         } else {
           auto mappings_result =
               SDL_AddGamepadMappingsFromFile(REXCVAR_GET(hid_mappings_file).c_str());
@@ -117,6 +124,10 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
     if (sdl_pumpevents_queued_) {
       attached_window_->app_context().CallInUIThreadSynchronous(
           [this]() { attached_window_->app_context().ExecutePendingFunctionsFromUIThread(); });
+    }
+    if (event_watch_registered_) {
+      SDL_RemoveEventWatch(EventWatchCallback, this);
+      event_watch_registered_ = false;
     }
     for (size_t i = 0; i < controllers_.size(); i++) {
       if (controllers_.at(i).sdl) {
@@ -203,7 +214,7 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state)
 
 X_RESULT SDLInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
   assert(sdl_events_initialized_ && SDL_Gamepad_initialized_);
-  if (user_index >= HID_SDL_USER_COUNT) {
+  if (user_index >= HID_SDL_USER_COUNT || !vibration) {
     return X_ERROR_BAD_ARGUMENTS;
   }
 
@@ -216,16 +227,10 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibrat
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
-#if SDL_VERSION_ATLEAST(2, 0, 9)
-  if (SDL_RumbleGamepad(controller->sdl, vibration->left_motor_speed, vibration->right_motor_speed,
-                        0)) {
-    return X_ERROR_FUNCTION_FAILED;
-  } else {
-    return X_ERROR_SUCCESS;
-  }
-#else
-  return X_ERROR_SUCCESS;
-#endif
+  return SDL_RumbleGamepad(controller->sdl, vibration->left_motor_speed,
+                           vibration->right_motor_speed, 0)
+             ? X_ERROR_SUCCESS
+             : X_ERROR_FUNCTION_FAILED;
 }
 
 X_RESULT SDLInputDriver::GetKeystroke(uint32_t users, uint32_t flags,
@@ -460,6 +465,10 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
   }
   // No player index or already taken, just take the first free slot.
   if (user_id < 0) {
+    if (event_watch_registered_) {
+      SDL_RemoveEventWatch(EventWatchCallback, this);
+      event_watch_registered_ = false;
+    }
     for (size_t i = 0; i < controllers_.size(); i++) {
       if (!controllers_.at(i).sdl) {
         user_id = static_cast<int>(i);
@@ -472,7 +481,8 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
   }
   if (user_id >= 0) {
     auto& state = controllers_.at(user_id);
-    state = {controller, {}};
+    state = {};
+    state.sdl = controller;
     // XInput seems to start with packet_number = 1 .
     state.state_changed = true;
     UpdateXCapabilities(state);
@@ -501,7 +511,9 @@ void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
 
 void SDLInputDriver::OnControllerDeviceAxisMotionLocked(const SDL_Event& event) {
   auto idx = GetControllerIndexFromInstanceID(event.gaxis.which);
-  assert(idx);
+  if (!idx) {
+    return;
+  }
   auto& pad = controllers_.at(*idx).state.gamepad;
   switch (event.gaxis.axis) {
     case SDL_GAMEPAD_AXIS_LEFTX:
@@ -516,14 +528,17 @@ void SDLInputDriver::OnControllerDeviceAxisMotionLocked(const SDL_Event& event) 
     case SDL_GAMEPAD_AXIS_RIGHTY:
       pad.thumb_ry = ~event.gaxis.value;
       break;
-    case SDL_GAMEPAD_AXIS_LEFT_TRIGGER:
-      pad.left_trigger = static_cast<uint8_t>(event.gaxis.value >> 7);
+    case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: {
+      const int clamped = event.gaxis.value > 0 ? event.gaxis.value : 0;
+      pad.left_trigger = static_cast<uint8_t>(clamped >> 7);
       break;
-    case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER:
-      pad.right_trigger = static_cast<uint8_t>(event.gaxis.value >> 7);
+    }
+    case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: {
+      const int clamped = event.gaxis.value > 0 ? event.gaxis.value : 0;
+      pad.right_trigger = static_cast<uint8_t>(clamped >> 7);
       break;
+    }
     default:
-      assert_always();
       break;
   }
   controllers_.at(*idx).state_changed = true;
@@ -566,7 +581,9 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
   static_assert(SDL_GAMEPAD_BUTTON_DPAD_RIGHT == 14);
 
   auto idx = GetControllerIndexFromInstanceID(event.gdevice.which);
-  assert(idx);
+  if (!idx) {
+    return;
+  }
   auto& controller = controllers_.at(*idx);
 
   uint16_t xbuttons = controller.state.gamepad.buttons;

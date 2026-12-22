@@ -30,6 +30,11 @@
 #include <ftw.h>
 #include <libgen.h>
 #include <pwd.h>
+#if REX_PLATFORM_MAC
+#include <climits>
+#include <cstdlib>
+#include <mach-o/dyld.h>
+#endif
 
 namespace rex {
 
@@ -52,10 +57,24 @@ std::filesystem::path to_path(const std::u16string_view source) {
 namespace filesystem {
 
 std::filesystem::path GetExecutablePath() {
+#if REX_PLATFORM_MAC
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  std::string raw(size, '\0');
+  if (_NSGetExecutablePath(raw.data(), &size) != 0) {
+    return {};
+  }
+  char resolved[PATH_MAX] = {};
+  if (realpath(raw.c_str(), resolved)) {
+    return std::filesystem::path(resolved);
+  }
+  return std::filesystem::path(raw.c_str());
+#else
   char buff[FILENAME_MAX] = "";
   readlink("/proc/self/exe", buff, FILENAME_MAX);
   std::string s(buff);
   return s;
+#endif
 }
 
 std::filesystem::path GetExecutableFolder() {
@@ -63,6 +82,19 @@ std::filesystem::path GetExecutableFolder() {
 }
 
 std::filesystem::path GetUserFolder() {
+#if REX_PLATFORM_MAC
+  if (auto home = rex::platform::env::get("HOME")) {
+    return std::filesystem::path(*home) / "Library" / "Application Support";
+  }
+  struct passwd pw1;
+  struct passwd* pw = nullptr;
+  char buf[4096];
+  getpwuid_r(getuid(), &pw1, buf, sizeof(buf), &pw);
+  if (pw && pw->pw_dir) {
+    return std::filesystem::path(pw->pw_dir) / "Library" / "Application Support";
+  }
+  return {};
+#else
   // get preferred data home
   if (auto xdg = rex::platform::env::get("XDG_DATA_HOME")) {
     return std::filesystem::path(*xdg);
@@ -80,6 +112,7 @@ std::filesystem::path GetUserFolder() {
   getpwuid_r(getuid(), &pw1, buf, sizeof(buf), &pw);
   assert(&pw1 == pw);  // sanity check
   return std::filesystem::path(pw->pw_dir) / ".local" / "share";
+#endif
 }
 
 FILE* OpenFile(const std::filesystem::path& path, const std::string_view mode) {
@@ -87,11 +120,19 @@ FILE* OpenFile(const std::filesystem::path& path, const std::string_view mode) {
 }
 
 bool Seek(FILE* file, int64_t offset, int origin) {
+#if REX_PLATFORM_MAC
+  return fseeko(file, off_t(offset), origin) == 0;
+#else
   return fseeko64(file, off64_t(offset), origin) == 0;
+#endif
 }
 
 int64_t Tell(FILE* file) {
+#if REX_PLATFORM_MAC
+  return int64_t(ftello(file));
+#else
   return int64_t(ftello64(file));
+#endif
 }
 
 bool TruncateStdioFile(FILE* file, uint64_t length) {
@@ -102,7 +143,11 @@ bool TruncateStdioFile(FILE* file, uint64_t length) {
   if (position < 0) {
     return false;
   }
+#if REX_PLATFORM_MAC
+  if (ftruncate(fileno(file), off_t(length))) {
+#else
   if (ftruncate64(fileno(file), off64_t(length))) {
+#endif
     return false;
   }
   if (uint64_t(position) > length) {
