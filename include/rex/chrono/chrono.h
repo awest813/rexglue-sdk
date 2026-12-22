@@ -116,6 +116,27 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
 
 namespace std::chrono {
 
+#if defined(_LIBCPP_VERSION) && (!defined(__cpp_lib_chrono) || __cpp_lib_chrono < 201907L)
+// AppleClang libc++ does not yet ship C++20 clock_time_conversion / clock_cast.
+template <class Dest, class Source>
+struct clock_time_conversion {};
+
+template <class DestClock, class SourceClock, class Duration>
+auto clock_cast(const std::chrono::time_point<SourceClock, Duration>& t) {
+  if constexpr (std::is_same_v<DestClock, SourceClock>) {
+    return t;
+  } else if constexpr (requires { clock_time_conversion<DestClock, SourceClock>{}(t); }) {
+    return clock_time_conversion<DestClock, SourceClock>{}(t);
+  } else if constexpr (requires { SourceClock::to_sys(t); DestClock::from_sys(SourceClock::to_sys(t)); }) {
+    return DestClock::from_sys(SourceClock::to_sys(t));
+  } else if constexpr (requires { SourceClock::to_sys(t); }) {
+    return SourceClock::to_sys(t);
+  } else {
+    return DestClock::from_sys(t);
+  }
+}
+#endif
+
 template <>
 struct clock_time_conversion<::rex::chrono::WinSystemClock, ::rex::chrono::XSystemClock> {
   using WClock_ = ::rex::chrono::WinSystemClock;
