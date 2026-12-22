@@ -29,6 +29,10 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <sys/socket.h>
+#if REX_PLATFORM_MAC
+#undef IPPROTO_TCP
+#undef IPPROTO_UDP
+#endif
 #endif
 
 namespace rex::system {
