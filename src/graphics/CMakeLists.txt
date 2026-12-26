@@ -171,7 +171,7 @@ if(REXGLUE_BUILD_TRACE_TOOLS AND REXGLUE_USE_VULKAN)
     )
 
     # --- rex-trace-viewer: interactive -------------------------------------
-    add_executable(rex-trace-viewer
+    add_executable(rex-trace-viewer WIN32
         ${REX_TRACE_TOOL_SOURCES}
         ${REX_TRACE_REPLAY_SOURCES}
         trace_viewer.cpp
