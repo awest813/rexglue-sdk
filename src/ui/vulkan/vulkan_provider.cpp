@@ -64,6 +64,20 @@ std::unique_ptr<VulkanProvider> VulkanProvider::Create(const bool with_gpu_emula
 
   const VulkanInstance::Functions& ifn = provider->vulkan_instance_->functions();
 
+  const auto device_type_name = [](VkPhysicalDeviceType type) -> const char* {
+    switch (type) {
+      case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+        return "discrete";
+      case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+        return "integrated";
+      case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+        return "virtual";
+      case VK_PHYSICAL_DEVICE_TYPE_CPU:
+        return "cpu";
+      default:
+        return "other";
+    }
+  };
   REXLOG_WARN(
       "Available Vulkan physical devices (use the 'vulkan_device' "
       "configuration variable to force a specific device):");
@@ -72,7 +86,8 @@ std::unique_ptr<VulkanProvider> VulkanProvider::Create(const bool with_gpu_emula
     VkPhysicalDeviceProperties physical_device_properties;
     ifn.vkGetPhysicalDeviceProperties(physical_devices[physical_device_index],
                                       &physical_device_properties);
-    REXLOG_WARN("* {}: {}", physical_device_index, physical_device_properties.deviceName);
+    REXLOG_WARN("* {}: {} ({})", physical_device_index, physical_device_properties.deviceName,
+                device_type_name(physical_device_properties.deviceType));
   }
 
   if (REXCVAR_GET(vulkan_device) >= 0 &&
@@ -88,9 +103,7 @@ std::unique_ptr<VulkanProvider> VulkanProvider::Create(const bool with_gpu_emula
     bool prefer_fragment_stores = REXCVAR_GET(vulkan_prefer_fragment_stores_and_atomics);
     bool prefer_vertex_stores = REXCVAR_GET(vulkan_prefer_vertex_pipeline_stores_and_atomics);
     bool prefer_fill_mode_non_solid = REXCVAR_GET(vulkan_prefer_fill_mode_non_solid);
-    if (with_gpu_emulation && physical_devices.size() > 1 &&
-        (prefer_geometry_shader || prefer_fragment_stores || prefer_vertex_stores ||
-         prefer_fill_mode_non_solid)) {
+    if (physical_devices.size() > 1) {
       struct PhysicalDeviceScore {
         VkPhysicalDevice physical_device;
         uint32_t score;
@@ -98,21 +111,48 @@ std::unique_ptr<VulkanProvider> VulkanProvider::Create(const bool with_gpu_emula
       std::vector<PhysicalDeviceScore> scored_devices;
       scored_devices.reserve(physical_devices.size());
       for (const VkPhysicalDevice physical_device : physical_devices) {
-        VkPhysicalDeviceFeatures supported_features = {};
-        ifn.vkGetPhysicalDeviceFeatures(physical_device, &supported_features);
-        uint32_t score = 0;
-        if (prefer_geometry_shader && supported_features.geometryShader) {
-          ++score;
+        VkPhysicalDeviceProperties props = {};
+        ifn.vkGetPhysicalDeviceProperties(physical_device, &props);
+        uint32_t type_rank = 1;
+        switch (props.deviceType) {
+          case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+            type_rank = 4;
+            break;
+          case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+            type_rank = 3;
+            break;
+          case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+            type_rank = 2;
+            break;
+          case VK_PHYSICAL_DEVICE_TYPE_CPU:
+            type_rank = 0;
+            break;
+          default:
+            type_rank = 1;
+            break;
         }
-        if (prefer_fragment_stores && supported_features.fragmentStoresAndAtomics) {
-          ++score;
+        uint32_t feature_score = 0;
+        if (with_gpu_emulation) {
+          VkPhysicalDeviceFeatures supported_features = {};
+          ifn.vkGetPhysicalDeviceFeatures(physical_device, &supported_features);
+          if (prefer_geometry_shader && supported_features.geometryShader) {
+            ++feature_score;
+          }
+          if (prefer_fragment_stores && supported_features.fragmentStoresAndAtomics) {
+            ++feature_score;
+          }
+          if (prefer_vertex_stores && supported_features.vertexPipelineStoresAndAtomics) {
+            ++feature_score;
+          }
+          if (prefer_fill_mode_non_solid && supported_features.fillModeNonSolid) {
+            ++feature_score;
+          }
         }
-        if (prefer_vertex_stores && supported_features.vertexPipelineStoresAndAtomics) {
-          ++score;
-        }
-        if (prefer_fill_mode_non_solid && supported_features.fillModeNonSolid) {
-          ++score;
-        }
+        // Prefer discrete hardware over integrated/software when feature
+        // coverage is equal, while keeping feature-complete GPUs ahead of
+        // feature-deficient ones (except always deprioritizing CPU rasterizers).
+        const uint32_t non_cpu_bonus = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) ? 0u : 100u;
+        const uint32_t score = non_cpu_bonus + (feature_score * 8u) + type_rank;
         scored_devices.push_back({physical_device, score});
       }
 
