@@ -813,15 +813,6 @@ void VulkanPipelineCache::SaveDriverPipelineCache() {
 }
 
 void VulkanPipelineCache::ShutdownShaderStorage() {
-  SaveDriverPipelineCache();
-  if (vk_pipeline_cache_ != VK_NULL_HANDLE) {
-    const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
-    vulkan_device->functions().vkDestroyPipelineCache(vulkan_device->device(), vk_pipeline_cache_,
-                                                      nullptr);
-    vk_pipeline_cache_ = VK_NULL_HANDLE;
-  }
-  vk_pipeline_cache_path_.clear();
-
   if (storage_write_thread_) {
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
@@ -833,6 +824,15 @@ void VulkanPipelineCache::ShutdownShaderStorage() {
   }
   storage_write_shader_queue_.clear();
   storage_write_pipeline_queue_.clear();
+
+  SaveDriverPipelineCache();
+  if (vk_pipeline_cache_ != VK_NULL_HANDLE) {
+    const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+    vulkan_device->functions().vkDestroyPipelineCache(vulkan_device->device(), vk_pipeline_cache_,
+                                                      nullptr);
+    vk_pipeline_cache_ = VK_NULL_HANDLE;
+  }
+  vk_pipeline_cache_path_.clear();
 
   if (pipeline_storage_file_) {
     fclose(pipeline_storage_file_);
@@ -3731,6 +3731,8 @@ void VulkanPipelineCache::StorageWriteThread() {
 
   bool flush_shaders = false;
   bool flush_pipelines = false;
+  uint32_t pipelines_since_driver_cache_save = 0;
+  auto last_driver_cache_save = std::chrono::steady_clock::now();
 
   while (true) {
     if (flush_shaders) {
@@ -3742,6 +3744,15 @@ void VulkanPipelineCache::StorageWriteThread() {
       flush_pipelines = false;
       assert_not_null(pipeline_storage_file_);
       fflush(pipeline_storage_file_);
+      if (pipelines_since_driver_cache_save > 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (pipelines_since_driver_cache_save >= 32 ||
+            (now - last_driver_cache_save) >= std::chrono::seconds(30)) {
+          SaveDriverPipelineCache();
+          pipelines_since_driver_cache_save = 0;
+          last_driver_cache_save = now;
+        }
+      }
     }
 
     const Shader* shader = nullptr;
@@ -3768,7 +3779,7 @@ void VulkanPipelineCache::StorageWriteThread() {
         storage_write_flush_pipelines_ = false;
         flush_pipelines = true;
       }
-      if (!shader && !write_pipeline) {
+      if (!shader && !write_pipeline && !flush_shaders && !flush_pipelines) {
         storage_write_request_cond_.wait(lock);
         continue;
       }
@@ -3794,6 +3805,7 @@ void VulkanPipelineCache::StorageWriteThread() {
     if (write_pipeline) {
       assert_not_null(pipeline_storage_file_);
       fwrite(&pipeline_description, sizeof(pipeline_description), 1, pipeline_storage_file_);
+      ++pipelines_since_driver_cache_save;
     }
   }
 }
