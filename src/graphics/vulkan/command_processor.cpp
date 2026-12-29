@@ -4766,25 +4766,6 @@ bool VulkanCommandProcessor::ShouldReadbackResolve(
         dest_fmt == uint32_t(xenos::ColorFormat::k_32_FLOAT)) {
       return false;
     }
-    // Skip 16:9 screen-space post-processing / bloom / DOF / UI intermediate
-    // resolves (1280x720, 640x360, 320x184, 160x96, 80x48 at origin 0,0) that
-    // are strictly GPU-sampled and never read by the CPU. This eliminates
-    // ~19 PCIe readbacks (~26 MB/frame) and 2x downscale passes per frame while
-    // preserving power-of-two strip resolves (e.g. daylight field relight
-    // 1024x256 pitch=2048, 512x128, 256x64, 128x32) and luminance (24x16, 8x8).
-    const uint32_t off_x = uint32_t(resolve_info.copy_dest_coordinate_info.offset_x_div_8) << 3;
-    const uint32_t off_y = uint32_t(resolve_info.copy_dest_coordinate_info.offset_y_div_8) << 3;
-    const uint32_t rect_w = uint32_t(resolve_info.coordinate_info.width_div_8) << 3;
-    const uint32_t rect_h = resolve_info.height_div_8 << 3;
-    const uint32_t pitch =
-        uint32_t(resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32) << 5;
-    if (off_x == 0 && off_y == 0 && pitch <= ((rect_w + 31u) & ~31u)) {
-      if ((rect_w == 1280u && rect_h == 720u) || (rect_w == 640u && rect_h == 360u) ||
-          (rect_w == 320u && rect_h == 184u) || (rect_w == 160u && rect_h == 96u) ||
-          (rect_w == 80u && rect_h == 48u)) {
-        return false;
-      }
-    }
   }
   return true;
 }
