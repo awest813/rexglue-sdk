@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -1434,7 +1435,7 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
 
   // Set page state.
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
-    auto& page_entry = page_table_[page_number];
+    PageEntry page_entry = page_table_[page_number];
     if (allocation_type & memory::kMemoryAllocationReserve) {
       if (!page_entry.state) {
         unreserved_page_count_--;
@@ -1446,6 +1447,8 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
     page_entry.allocation_protect = protect;
     page_entry.current_protect = protect;
     page_entry.state = memory::kMemoryAllocationReserve | allocation_type;
+    std::atomic_ref<uint64_t>(page_table_[page_number].qword)
+        .store(page_entry.qword, std::memory_order_release);
   }
 
   return true;
@@ -1588,7 +1591,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
 
   // Set page state.
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
-    auto& page_entry = page_table_[page_number];
+    PageEntry page_entry = page_table_[page_number];
     if (!page_entry.state) {
       unreserved_page_count_--;
     }
@@ -1597,6 +1600,8 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
     page_entry.allocation_protect = protect;
     page_entry.current_protect = protect;
     page_entry.state = memory::kMemoryAllocationReserve | allocation_type;
+    std::atomic_ref<uint64_t>(page_table_[page_number].qword)
+        .store(page_entry.qword, std::memory_order_release);
   }
 
   *out_address = heap_base_ + (start_page_number << page_size_shift_);
@@ -1625,8 +1630,10 @@ bool BaseHeap::Decommit(uint32_t address, uint32_t size) {
 
   // Perform table change.
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
-    auto& page_entry = page_table_[page_number];
+    PageEntry page_entry = page_table_[page_number];
     page_entry.state &= ~memory::kMemoryAllocationCommit;
+    std::atomic_ref<uint64_t>(page_table_[page_number].qword)
+        .store(page_entry.qword, std::memory_order_release);
   }
 
   return true;
@@ -1679,8 +1686,8 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   // Perform table change.
   uint32_t end_page_number = base_page_number + base_page_entry.region_page_count - 1;
   for (uint32_t page_number = base_page_number; page_number <= end_page_number; ++page_number) {
-    auto& page_entry = page_table_[page_number];
-    page_entry.qword = 0;
+    std::atomic_ref<uint64_t>(page_table_[page_number].qword)
+        .store(0, std::memory_order_release);
     unreserved_page_count_++;
   }
 
@@ -1762,8 +1769,10 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
 
   // Perform table change.
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
-    auto& page_entry = page_table_[page_number];
+    PageEntry page_entry = page_table_[page_number];
     page_entry.current_protect = protect;
+    std::atomic_ref<uint64_t>(page_table_[page_number].qword)
+        .store(page_entry.qword, std::memory_order_release);
   }
 
   return true;
@@ -1851,13 +1860,14 @@ bool BaseHeap::QueryBaseAndSize(uint32_t* in_out_address, uint32_t* out_size) {
 
 bool BaseHeap::QueryProtect(uint32_t address, uint32_t* out_protect) {
   uint32_t page_number = (address - heap_base_) >> page_size_shift_;
-  if (page_number > page_table_.size()) {
+  if (page_number >= page_table_.size()) {
     REXSYS_ERROR("BaseHeap::QueryProtect base page out of range");
     *out_protect = 0;
     return false;
   }
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
-  auto page_entry = page_table_[page_number];
+  PageEntry page_entry;
+  page_entry.qword =
+      std::atomic_ref<uint64_t>(page_table_[page_number].qword).load(std::memory_order_acquire);
   *out_protect = page_entry.current_protect;
   return true;
 }

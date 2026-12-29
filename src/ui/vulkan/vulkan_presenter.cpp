@@ -59,6 +59,28 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_mailbox, true, "UI/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
                     "Allow FIFO relaxed present mode");
 
+REXCVAR_DEFINE_BOOL(vulkan_immediate_dwm_flush, true, "UI/Vulkan",
+                    "On Windows, pace IMMEDIATE swapchain presents to DWM VBlank via DwmFlush() "
+                    "without holding the Vulkan queue lock (eliminates tearing without FIFO stalls)");
+
+#if REX_PLATFORM_WIN32
+namespace {
+void PaceImmediatePresentToDwmVBlank() {
+  using DwmFlushFn = HRESULT(WINAPI*)();
+  static DwmFlushFn fn = []() -> DwmFlushFn {
+    HMODULE mod = ::GetModuleHandleW(L"dwmapi.dll");
+    if (!mod) {
+      mod = ::LoadLibraryW(L"dwmapi.dll");
+    }
+    return mod ? reinterpret_cast<DwmFlushFn>(::GetProcAddress(mod, "DwmFlush")) : nullptr;
+  }();
+  if (fn) {
+    fn();
+  }
+}
+}  // namespace
+#endif
+
 namespace rex {
 namespace ui {
 namespace vulkan {
@@ -759,7 +781,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width, new_surface_height,
         old_swapchain, paint_context_.present_queue_family, new_swapchain_format,
-        paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo, surface_unusable,
+        paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo,
+        paint_context_.swapchain_is_immediate, surface_unusable,
         paint_context_.swapchain_transfer_src);
     // Destroy the old swapchain that may be retired now.
     if (old_swapchain != VK_NULL_HANDLE) {
@@ -853,7 +876,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     paint_context_.swapchain = PaintContext::CreateSwapchainForVulkanSurface(
         vulkan_device_, paint_context_.vulkan_surface, new_surface_width, new_surface_height,
         VK_NULL_HANDLE, paint_context_.present_queue_family, new_swapchain_format,
-        paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo, surface_unusable,
+        paint_context_.swapchain_extent, paint_context_.swapchain_is_fifo,
+        paint_context_.swapchain_is_immediate, surface_unusable,
         paint_context_.swapchain_transfer_src);
     if (paint_context_.swapchain == VK_NULL_HANDLE) {
       // Failed to create the swapchain for the new Vulkan surface - destroy the
@@ -1115,8 +1139,8 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
 VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     const VulkanDevice* vulkan_device, VkSurfaceKHR surface, uint32_t width, uint32_t height,
     VkSwapchainKHR old_swapchain, uint32_t& present_queue_family_out, VkFormat& image_format_out,
-    VkExtent2D& image_extent_out, bool& is_fifo_out, bool& ui_surface_unusable_out,
-    bool& image_transfer_src_out) {
+    VkExtent2D& image_extent_out, bool& is_fifo_out, bool& is_immediate_out,
+    bool& ui_surface_unusable_out, bool& image_transfer_src_out) {
   ui_surface_unusable_out = false;
   image_transfer_src_out = false;
 
@@ -1435,6 +1459,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   image_extent_out = swapchain_create_info.imageExtent;
   is_fifo_out = swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_KHR ||
                 swapchain_create_info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+  is_immediate_out = swapchain_create_info.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR;
   return swapchain;
 }
 
@@ -2067,6 +2092,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
                 swapchain_effect, paint_context_.swapchain_render_pass);
             if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
               guest_output_flow.effect_count = 0;
+            } else {
+              swapchain_effect_pipeline.swapchain_format =
+                  paint_context_.swapchain_render_pass_format;
             }
           }
         }
@@ -2480,6 +2508,14 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   present_info.pSwapchains = &paint_context_.swapchain;
   present_info.pImageIndices = &swapchain_image_index;
   present_info.pResults = nullptr;
+#if REX_PLATFORM_WIN32
+  // Pace IMMEDIATE presents to Windows DWM VBlank BEFORE acquiring the Vulkan
+  // queue lock so GPU command processing and resolve readback fences never stall
+  // while still eliminating mid-scanout tearing and pregame intro frame jitter.
+  if (paint_context_.swapchain_is_immediate && REXCVAR_GET(vulkan_immediate_dwm_flush)) {
+    PaceImmediatePresentToDwmVBlank();
+  }
+#endif
   VkResult present_result;
   {
     const VulkanDevice::Queue::Acquisition queue_acquisition =

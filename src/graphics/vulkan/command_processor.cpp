@@ -804,14 +804,10 @@ void VulkanCommandProcessor::InvalidateGpuMemory() {
 void VulkanCommandProcessor::InvalidateAllVertexBufferResidency() {
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
-  for (VertexBufferState& state : vertex_buffer_states_) {
-    state.address = UINT32_MAX;
-    state.size = UINT32_MAX;
-  }
 }
 
 void VulkanCommandProcessor::InvalidateVertexBufferResidency(uint32_t vfetch_index) {
-  if (vfetch_index >= vertex_buffer_states_.size()) {
+  if (vfetch_index >= kVertexFetchCount) {
     return;
   }
   vertex_buffers_in_sync_[vfetch_index >> 6] &= ~(uint64_t(1) << (vfetch_index & 63));
@@ -822,10 +818,10 @@ void VulkanCommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first
   if (first_vfetch > last_vfetch) {
     std::swap(first_vfetch, last_vfetch);
   }
-  if (first_vfetch >= vertex_buffer_states_.size()) {
+  if (first_vfetch >= kVertexFetchCount) {
     return;
   }
-  last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
+  last_vfetch = std::min(last_vfetch, uint32_t(kVertexFetchCount - 1));
   for (uint32_t vfetch_index = first_vfetch; vfetch_index <= last_vfetch; ++vfetch_index) {
     InvalidateVertexBufferResidency(vfetch_index);
   }
@@ -4310,11 +4306,6 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                       vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
           return false;
       }
-      VertexBufferState& state = vertex_buffer_states_[vfetch_index];
-      if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
-        vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
-        continue;
-      }
       if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
         REXGPU_ERROR(
             "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
@@ -4322,8 +4313,6 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
             vfetch_constant.address << 2, vfetch_constant.size << 2);
         return false;
       }
-      state.address = vfetch_constant.address;
-      state.size = vfetch_constant.size;
       vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
     }
   }
@@ -4776,6 +4765,25 @@ bool VulkanCommandProcessor::ShouldReadbackResolve(
         dest_fmt == uint32_t(xenos::ColorFormat::k_16_16_16_16_FLOAT) ||
         dest_fmt == uint32_t(xenos::ColorFormat::k_32_FLOAT)) {
       return false;
+    }
+    // Skip 16:9 screen-space post-processing / bloom / DOF / UI intermediate
+    // resolves (1280x720, 640x360, 320x184, 160x96, 80x48 at origin 0,0) that
+    // are strictly GPU-sampled and never read by the CPU. This eliminates
+    // ~19 PCIe readbacks (~26 MB/frame) and 2x downscale passes per frame while
+    // preserving power-of-two strip resolves (e.g. daylight field relight
+    // 1024x256 pitch=2048, 512x128, 256x64, 128x32) and luminance (24x16, 8x8).
+    const uint32_t off_x = uint32_t(resolve_info.copy_dest_coordinate_info.offset_x_div_8) << 3;
+    const uint32_t off_y = uint32_t(resolve_info.copy_dest_coordinate_info.offset_y_div_8) << 3;
+    const uint32_t rect_w = uint32_t(resolve_info.coordinate_info.width_div_8) << 3;
+    const uint32_t rect_h = resolve_info.height_div_8 << 3;
+    const uint32_t pitch =
+        uint32_t(resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32) << 5;
+    if (off_x == 0 && off_y == 0 && pitch <= ((rect_w + 31u) & ~31u)) {
+      if ((rect_w == 1280u && rect_h == 720u) || (rect_w == 640u && rect_h == 360u) ||
+          (rect_w == 320u && rect_h == 184u) || (rect_w == 160u && rect_h == 96u) ||
+          (rect_w == 80u && rect_h == 48u)) {
+        return false;
+      }
     }
   }
   return true;
