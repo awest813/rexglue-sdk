@@ -1106,11 +1106,6 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
     builder_->addExecutionMode(function_main_, spv::ExecutionModeOriginUpperLeft);
     if (output_fragment_depth_ != spv::NoResult) {
       builder_->addExecutionMode(function_main_, spv::ExecutionModeDepthReplacing);
-      if (!current_shader().writes_depth() &&
-          GetSpirvShaderModification().pixel.depth_stencil_mode ==
-              Modification::DepthStencilMode::kFloat24Truncating) {
-        builder_->addExecutionMode(function_main_, spv::ExecutionModeDepthLess);
-      }
     }
     if (IsExecutionModeEarlyFragmentTests()) {
       builder_->addExecutionMode(function_main_, spv::ExecutionModeEarlyFragmentTests);
@@ -2859,7 +2854,7 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
   }
 
   // Is front facing.
-  if (edram_fragment_shader_interlock_ ||
+  if (edram_fragment_shader_interlock_ || float24_depth_from_fragment_coordinates ||
       (param_gen_needed && !GetSpirvShaderModification().pixel.param_gen_point)) {
     input_front_facing_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassInput,
                                                    type_bool_, "gl_FrontFacing");

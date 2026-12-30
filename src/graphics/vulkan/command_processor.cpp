@@ -7085,14 +7085,14 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     }
   }
 
-  if (edram_fragment_shader_interlock) {
-    uint32_t depth_base_dwords_scaled = rb_depth_info.depth_base * edram_tile_dwords_scaled;
-    dirty |= system_constants_.edram_depth_base_dwords_scaled != depth_base_dwords_scaled;
-    system_constants_.edram_depth_base_dwords_scaled = depth_base_dwords_scaled;
-
+  if (edram_fragment_shader_interlock ||
+      render_target_cache_->depth_float24_convert_in_pixel_shader()) {
     // For non-polygons, front polygon offset is used, and it's enabled if
     // POLY_OFFSET_PARA_ENABLED is set, for polygons, separate front and back
-    // are used.
+    // are used. When converting float24 depth in the pixel shader on the FBO
+    // path, writing gl_FragDepth disables hardware vkCmdSetDepthBias, so the
+    // shader applies these polygon offset constants directly (critical for
+    // shadow map bias).
     float poly_offset_front_scale = 0.0f, poly_offset_front_offset = 0.0f;
     float poly_offset_back_scale = 0.0f, poly_offset_back_offset = 0.0f;
     if (primitive_polygonal) {
@@ -7128,6 +7128,12 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     system_constants_.edram_poly_offset_back_scale = poly_offset_back_scale;
     dirty |= system_constants_.edram_poly_offset_back_offset != poly_offset_back_offset;
     system_constants_.edram_poly_offset_back_offset = poly_offset_back_offset;
+  }
+
+  if (edram_fragment_shader_interlock) {
+    uint32_t depth_base_dwords_scaled = rb_depth_info.depth_base * edram_tile_dwords_scaled;
+    dirty |= system_constants_.edram_depth_base_dwords_scaled != depth_base_dwords_scaled;
+    system_constants_.edram_depth_base_dwords_scaled = depth_base_dwords_scaled;
 
     if (depth_stencil_enabled && normalized_depth_control.stencil_enable) {
       uint32_t stencil_front_reference_masks = rb_stencilrefmask.value & 0xFFFFFF;

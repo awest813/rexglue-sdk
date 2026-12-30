@@ -1389,10 +1389,63 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
           assert_true(input_sample_id_ != spv::NoResult);
           builder_->createLoad(input_sample_id_, spv::NoPrecision);
         }
+        // Reconstruct guest [0, 1] depth from host [0, 0.5] and apply polygon
+        // offset (since writing gl_FragDepth disables hardware vkCmdSetDepthBias
+        // per the Vulkan specification, which would otherwise strip shadow map bias).
+        depth = builder_->createNoContractionBinOp(spv::OpFMul, type_float_, depth,
+                                                   builder_->makeFloatConstant(2.0f));
+        assert_true(input_front_facing_ != spv::NoResult);
+        spv::Id front_facing = builder_->createLoad(input_front_facing_, spv::NoPrecision);
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(kSystemConstantEdramPolyOffsetFrontScale));
+        spv::Id poly_offset_front_scale = builder_->createLoad(
+            builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                        id_vector_temp_),
+            spv::NoPrecision);
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(kSystemConstantEdramPolyOffsetBackScale));
+        spv::Id poly_offset_back_scale = builder_->createLoad(
+            builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                        id_vector_temp_),
+            spv::NoPrecision);
+        spv::Id poly_offset_scale = builder_->createTriOp(
+            spv::OpSelect, type_float_, front_facing, poly_offset_front_scale,
+            poly_offset_back_scale);
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(kSystemConstantEdramPolyOffsetFrontOffset));
+        spv::Id poly_offset_front_offset = builder_->createLoad(
+            builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                        id_vector_temp_),
+            spv::NoPrecision);
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(kSystemConstantEdramPolyOffsetBackOffset));
+        spv::Id poly_offset_back_offset = builder_->createLoad(
+            builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                        id_vector_temp_),
+            spv::NoPrecision);
+        spv::Id poly_offset_offset = builder_->createTriOp(
+            spv::OpSelect, type_float_, front_facing, poly_offset_front_offset,
+            poly_offset_back_offset);
+        spv::Id depth_dx_abs = builder_->createUnaryBuiltinCall(
+            type_float_, ext_inst_glsl_std_450_, GLSLstd450FAbs,
+            builder_->createUnaryOp(spv::OpDPdx, type_float_, depth));
+        spv::Id depth_dy_abs = builder_->createUnaryBuiltinCall(
+            type_float_, ext_inst_glsl_std_450_, GLSLstd450FAbs,
+            builder_->createUnaryOp(spv::OpDPdy, type_float_, depth));
+        spv::Id depth_max_slope = builder_->createBinBuiltinCall(
+            type_float_, ext_inst_glsl_std_450_, GLSLstd450FMax, depth_dx_abs, depth_dy_abs);
+        spv::Id poly_offset = builder_->createNoContractionBinOp(
+            spv::OpFAdd, type_float_,
+            builder_->createNoContractionBinOp(spv::OpFMul, type_float_, poly_offset_scale,
+                                               depth_max_slope),
+            poly_offset_offset);
         depth = builder_->createTriBuiltinCall(
             type_float_, ext_inst_glsl_std_450_, GLSLstd450NClamp,
-            builder_->createNoContractionBinOp(spv::OpFMul, type_float_, depth,
-                                               builder_->makeFloatConstant(2.0f)),
+            builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, depth, poly_offset),
             const_float_0_, const_float_1_);
       }
       // Convert guest [0, 1] float32 to float24 and back to host [0, 0.5].
