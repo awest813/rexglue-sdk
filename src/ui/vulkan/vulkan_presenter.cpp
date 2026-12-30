@@ -59,9 +59,9 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_mailbox, true, "UI/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
                     "Allow FIFO relaxed present mode");
 
-REXCVAR_DEFINE_BOOL(vulkan_immediate_dwm_flush, true, "UI/Vulkan",
+REXCVAR_DEFINE_BOOL(vulkan_immediate_dwm_flush, false, "UI/Vulkan",
                     "On Windows, pace IMMEDIATE swapchain presents to DWM VBlank via DwmFlush() "
-                    "without holding the Vulkan queue lock (eliminates tearing without FIFO stalls)");
+                    "(disabled by default to avoid double-VBlank stutter with UI VSync ticks)");
 
 #if REX_PLATFORM_WIN32
 namespace {
@@ -1062,11 +1062,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     paint_context_.swapchain_framebuffers.emplace_back(image_view, framebuffer);
   }
 
-  // With triple-buffered swapchains (3+ images), presenting directly from the
-  // guest output thread stays tear-free (FIFO) without routing every frame
-  // through the UI message loop (which throttles Intel Arc on Windows to 15-20 FPS).
-  is_vsync_implicit_out =
-      paint_context_.swapchain_is_fifo && paint_context_.swapchain_framebuffers.size() < 3;
+  is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
   return SurfacePaintConnectResult::kSuccess;
 }
 
